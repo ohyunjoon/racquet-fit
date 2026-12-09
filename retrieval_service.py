@@ -63,6 +63,23 @@ BRANDS = {'Wilson': ('wilson', '윌슨'), 'Yonex': ('yonex', '요넥스'),
           'Dunlop': ('dunlop', '던롭', '던로프', '던랍')}
 
 
+YEAR = r'(?<!\d)((?:19|20)\d{2})(?![\d.]|\s*(?:g|kg|그램|킬로그램))'
+YEAR_OPS = {'이후': '이상', '부터': '이상', '이전': '이하', '까지': '이하'}
+
+
+def extract_year_conditions(question):
+    year_range = re.search(rf'{YEAR}\s*년?\s*(?:부터|에서|[~～–-])\s*{YEAR}\s*년?', question)
+    if year_range:
+        low, high = map(int, year_range.groups())
+        return [('release_year', '이상', low), ('release_year', '이하', high)]
+    pattern = rf'{YEAR}\s*(?:년형|년도|년)?\s*(이후|부터|이전|까지|이상|이하|미만|초과)?'
+    matches = re.findall(pattern, question)
+    # 여러 세대를 나열한 모델 조회는 의미 검색에서 처리한다.
+    if len(matches) > 1 and not all(op for _, op in matches):
+        return []
+    return [('release_year', YEAR_OPS.get(op, op), int(year)) for year, op in matches]
+
+
 def extract_numeric_conditions(question):
     """지원하는 표현만 추출한다. 반환값: (필드, 비교 연산, 값)."""
     q = question.lower()
@@ -99,26 +116,22 @@ def extract_numeric_conditions(question):
     if includes and not excludes:
         conditions = [('strung_weight_g' if f == 'unstrung_weight_g' else f, op, v)
                       for f, op, v in conditions]
-    return conditions
+    return conditions + extract_year_conditions(q)
 
 
 def filter_docs_by_specs(doc_index, question, conditions):
     """숫자 비교를 통과한 문서만 반환. 누락된 값은 조건을 충족하지 않는다."""
     q = question.lower()
     # '헤드 사이즈'라는 표현을 HEAD 브랜드로 오인하지 않는다.
-    brand_text = re.sub(r'(?:헤드|head)\s*(?:사이즈|크기|size|면적)', '', q)
+    head_area = rf'(?:헤드|head)\s*(?:사이즈|크기|size|면적|(?={NUMBER}\s*{HEAD}))'
+    brand_text = re.sub(head_area, '', q)
     brands = {brand for brand, aliases in BRANDS.items()
               if any(alias in brand_text for alias in aliases)}
-    years = {int(y) for y in re.findall(r'(?<!\d)(202[4-6])(?!\d)', q)}
-    if re.search(r"202[4-6]\s*년?\s*(?:이후|이전|부터|까지|이상|이하)", q):
-        years = set()
     matched = []
     for item in doc_index:
         doc = item['document']
         specs = doc.get('specs', {})
         if brands and specs.get('brand') not in brands:
-            continue
-        if len(years) == 1 and specs.get('release_year') not in years:
             continue
         if all(isinstance(specs.get(field), (int, float)) and
                COMPARISONS[op](specs[field], value)
@@ -129,6 +142,11 @@ def filter_docs_by_specs(doc_index, question, conditions):
 
 def retrieve_racquet_docs(client, doc_index, question, top_k, min_similarity):
     """수치 조건은 정확히 필터링, 일반 질문은 기존 RAG 검색을 사용."""
+    # 음식이나 음료를 대상으로 한 무게 질문에는 라켓 후보를 붙이지 않는다.
+    food_topic = re.search(r'원두|커피|단백질|초콜릿|coffee|chocolate', question, re.I)
+    racquet_topic = re.search(r'라켓|라케트|테니스|racquet|racket|tennis', question, re.I)
+    if food_topic and not racquet_topic:
+        return [], 'off_topic'
     conditions = extract_numeric_conditions(question)
     # 포함/미포함을 동시에 묻거나 숫자 조건이 OR로 연결된 경우 기존 검색으로 넘긴다.
     q = question.lower()
